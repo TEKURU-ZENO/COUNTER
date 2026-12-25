@@ -6,7 +6,7 @@ and frontend TypeScript codegen.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,6 +16,10 @@ from packages.domain.models import (
     GuardDecisionKind,
     OrderState,
 )
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class ModifierSelectionSchema(BaseModel):
@@ -122,7 +126,7 @@ class ToolInvocationSchema(BaseModel):
     reason: str
     result: dict[str, Any] | None = None
     latency_ms: int = 0
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=_utc_now)
 
 
 class PaymentRecordSchema(BaseModel):
@@ -132,7 +136,7 @@ class PaymentRecordSchema(BaseModel):
     status: str
     amount_cents: int
     fee_cents: int = 0
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=_utc_now)
 
 
 class RefundRecordSchema(BaseModel):
@@ -144,7 +148,7 @@ class RefundRecordSchema(BaseModel):
     reason: str
     status: str
     approved_by: str | None = None
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=_utc_now)
 
 
 class ApprovalRequestSchema(BaseModel):

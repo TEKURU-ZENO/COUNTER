@@ -16,7 +16,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from apps.agent import catalog_match
 from apps.agent.llm import ToolSpec
@@ -25,8 +25,7 @@ from apps.api.db.repository import OrderRepository
 from apps.core import identity
 from apps.core.container import Container
 from packages.domain.consent import consent_prompt, quote_short_code
-from packages.domain.guard import Guard
-from packages.domain.models import CartItem, GuardDecisionKind, ModifierSelection, OrderState
+from packages.domain.models import ActorType, CartItem, GuardDecisionKind, ModifierSelection, OrderState
 from packages.domain.pricing import PricingError, calculate_quote, format_cents
 
 # ---------------------------------------------------------------------- argument models
@@ -36,6 +35,9 @@ _NUMBER_WORDS = {
     "nine": 9, "ten": 10, "a": 1, "an": 1, "single": 1, "couple": 2, "pair": 2, "dozen": 12,
 }
 _AMBIGUOUS_QTY = {"to", "too", "for", "fore", "won", "tree", "ate"}
+MAX_ITEM_QTY = 20
+MAX_CART_QTY = 50
+MAX_OTP_CHALLENGES_PER_CALL = 3
 
 
 class _Args(BaseModel):
@@ -43,9 +45,18 @@ class _Args(BaseModel):
 
 
 class CartLine(_Args):
-    item_id: str = Field(min_length=1, max_length=120,
-                         description="Menu item id from the MENU, or the caller's own words if you are not sure which item")
-    quantity: int = Field(ge=1, le=20, description="How many. Ask the caller if unsure; never guess.")
+    item_id: str = Field(
+        min_length=1,
+        max_length=120,
+        validation_alias=AliasChoices("item_id", "id"),
+        description="Menu item_id from the MENU, or the caller's own words if you are not sure which item",
+    )
+    quantity: int = Field(
+        ge=1,
+        le=20,
+        validation_alias=AliasChoices("quantity", "qty"),
+        description="How many. Ask the caller if unsure; never guess.",
+    )
     modifiers: list[str] = Field(default_factory=list, max_length=6, description="Modifier ids or names")
 
     @field_validator("quantity", mode="before")
@@ -69,14 +80,20 @@ class SetCartArgs(_Args):
 
 
 class SendPaymentLinkArgs(_Args):
-    quote_hash: str = Field(pattern=r"^[0-9a-f]{64}$", description="quote_hash from the current call state")
+    quote_hash: str = Field(
+        pattern=r"^([0-9a-f]{64}|[0-9]{4})$",
+        description="quote_hash (or 4-digit quote_short_code) from CURRENT CALL STATE",
+    )
     save_paypal_for_next_time: bool = Field(
         default=False, description="Only true if the caller explicitly asked to save PayPal for future phone orders"
     )
 
 
 class UseSavedPayPalArgs(_Args):
-    quote_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    quote_hash: str = Field(
+        pattern=r"^([0-9a-f]{64}|[0-9]{4})$",
+        description="quote_hash (or 4-digit quote_short_code) from CURRENT CALL STATE",
+    )
 
 
 class VerifySmsCodeArgs(_Args):
@@ -115,10 +132,24 @@ TOOL_MODELS: dict[str, tuple[type[_Args], str]] = {
 }
 
 
+def _inline_refs(node: Any, defs: dict[str, Any]) -> Any:
+    if isinstance(node, dict):
+        if "$ref" in node and isinstance(node["$ref"], str) and node["$ref"].startswith("#/$defs/"):
+            ref_name = node["$ref"].removeprefix("#/$defs/")
+            resolved = dict(defs.get(ref_name, {}))
+            resolved.pop("title", None)
+            return _inline_refs(resolved, defs)
+        return {k: _inline_refs(v, defs) for k, v in node.items() if k not in ("$defs", "title")}
+    if isinstance(node, list):
+        return [_inline_refs(item, defs) for item in node]
+    return node
+
+
 def _schema(model: type[BaseModel]) -> dict[str, Any]:
-    schema = model.model_json_schema()
-    schema.pop("title", None)
-    return schema
+    raw = model.model_json_schema()
+    defs = raw.get("$defs", {})
+    inlined: dict[str, Any] = _inline_refs(raw, defs)
+    return inlined
 
 
 TOOL_SPECS = [ToolSpec(name, desc, _schema(model)) for name, (model, desc) in TOOL_MODELS.items()]
@@ -186,11 +217,11 @@ class AgentTools:
         self.state = state
         # The raw number is held only for this request (to send SMS); it is never persisted.
         self.caller_phone = caller_phone
-        self.guard = Guard()
+        self.guard = container.payments.guard
 
     async def run(self, name: str, args: _Args) -> ToolOutcome:
         t0 = time.perf_counter()
-        outcome = await getattr(self, f"_{name}")(args)
+        outcome: ToolOutcome = await getattr(self, f"_{name}")(args)
         await self._log(name, args, outcome, int((time.perf_counter() - t0) * 1000))
         return outcome
 
@@ -269,8 +300,37 @@ class AgentTools:
                  "instruction": "Ask the caller; then call set_cart again with item ids."},
                 low_confidence=True,
             )
+
+        merged_by_key: dict[tuple[str, tuple[str, ...]], CartItem] = {}
+        for ci in cart:
+            mod_key = tuple(sorted(m.modifier_id for m in ci.modifiers))
+            key = (ci.item_id, mod_key)
+            if key in merged_by_key:
+                prev = merged_by_key[key]
+                merged_by_key[key] = CartItem(prev.item_id, prev.name, prev.qty + ci.qty, prev.modifiers)
+            else:
+                merged_by_key[key] = ci
+        consolidated_cart = list(merged_by_key.values())
+        for ci in consolidated_cart:
+            if ci.qty > MAX_ITEM_QTY:
+                return ToolOutcome(
+                    False,
+                    {"error": f"Maximum quantity per item is {MAX_ITEM_QTY}; '{ci.name}' requested {ci.qty}."},
+                )
+        if sum(ci.qty for ci in consolidated_cart) > MAX_CART_QTY:
+            return ToolOutcome(
+                False,
+                {"error": f"Cart exceeds maximum {MAX_CART_QTY} total items; transfer to staff for catering."},
+            )
+
         try:
-            quote = calculate_quote(self.state.shop_id, cart, menu, tax_rate_bps=self.c.settings.tax_rate_bps)
+            quote = calculate_quote(
+                self.state.shop_id,
+                consolidated_cart,
+                menu,
+                tax_rate_bps=self.c.settings.tax_rate_bps,
+                secret_salt=self.c.settings.secret_key.get_secret_value(),
+            )
         except PricingError as exc:
             return ToolOutcome(False, {"error": str(exc)})
         decision = self.guard.evaluate_quote(quote)
@@ -305,13 +365,23 @@ class AgentTools:
     def _order_locked(self) -> bool:
         return self.state.approval_url is not None
 
+    def _resolve_quote_token(self, token: str) -> str | None:
+        if not self.state.quote_hash:
+            return None
+        if token == self.state.quote_hash:
+            return self.state.quote_hash
+        if len(token) == 4 and token == quote_short_code(self.state.quote_hash):
+            return self.state.quote_hash
+        return None
+
     # -- payment
 
     async def _send_payment_link(self, args: SendPaymentLinkArgs) -> ToolOutcome:
-        if not self.state.order_id or args.quote_hash != self.state.quote_hash:
+        resolved_hash = self._resolve_quote_token(args.quote_hash)
+        if not self.state.order_id or resolved_hash is None:
             return ToolOutcome(False, {"error": "quote_hash does not match the current quote; read back the order again"})
         result = await self.c.payments.send_payment_link(
-            self.state.order_id, args.quote_hash, vault_opt_in=args.save_paypal_for_next_time
+            self.state.order_id, resolved_hash, vault_opt_in=args.save_paypal_for_next_time
         )
         if not result.ok:
             return ToolOutcome(False, {"error": result.reason})
@@ -326,7 +396,8 @@ class AgentTools:
                                   "say": "Tell the caller the link was sent and the kitchen starts once PayPal confirms."})
 
     async def _use_saved_paypal(self, args: UseSavedPayPalArgs) -> ToolOutcome:
-        if not self.state.order_id or args.quote_hash != self.state.quote_hash or self.state.total_cents is None:
+        resolved_hash = self._resolve_quote_token(args.quote_hash)
+        if not self.state.order_id or resolved_hash is None or self.state.total_cents is None:
             return ToolOutcome(False, {"error": "quote_hash does not match the current quote"})
         async with self.c.session_maker() as session, session.begin():
             repo = OrderRepository(session)
@@ -337,6 +408,11 @@ class AgentTools:
                 return ToolOutcome(False, {"error": f"Total is above the saved-PayPal limit of "
                                                     f"{format_cents(mandate.max_charge_cents)}; offer a payment link."})
             if await repo.verified_step_up(self.call_id, mandate.id) is None:
+                if await repo.challenge_count_for_call(self.call_id) >= MAX_OTP_CHALLENGES_PER_CALL:
+                    return ToolOutcome(
+                        False,
+                        {"error": "Too many verification codes requested on this call; offer a payment link."},
+                    )
                 code = identity.new_otp()
                 key = self.c.settings.secret_key.get_secret_value()
                 await repo.create_challenge(call_id=self.call_id, mandate_id=mandate.id,
@@ -422,9 +498,7 @@ class AgentTools:
         return ToolOutcome(True, {"status": "ending"})
 
 
-def _agent():  # small indirection to avoid importing ActorType at module top in two places
-    from packages.domain.models import ActorType
-
+def _agent() -> ActorType:
     return ActorType.AGENT
 
 

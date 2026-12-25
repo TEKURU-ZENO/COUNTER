@@ -23,7 +23,12 @@ import httpx
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
 
 from packages.domain.money import PayPalLine, build_purchase_unit, money
-from packages.paypal_gateway.types import PayPalError, PayPalRetryableError, WebhookHeaders
+from packages.paypal_gateway.types import (
+    PayPalError,
+    PayPalRetryableError,
+    WebhookHeaders,
+    validate_request_id,
+)
 
 logger = logging.getLogger("counter.paypal")
 
@@ -81,6 +86,13 @@ class PayPalClient:
                 )
             except httpx.RequestError as exc:
                 raise PayPalRetryableError(f"Token request transport error: {exc}") from exc
+            if resp.status_code in (429, 500, 502, 503, 504):
+                raise PayPalRetryableError(
+                    f"OAuth token transient error {resp.status_code}",
+                    resp.status_code,
+                    _safe_json(resp),
+                    retry_after_seconds=_parse_retry_after(resp),
+                )
             if resp.status_code != 200:
                 raise PayPalError("OAuth token request failed", resp.status_code, _safe_json(resp))
             payload = resp.json()
@@ -98,6 +110,8 @@ class PayPalClient:
         request_id: str | None = None,
         prefer_representation: bool = True,
     ) -> dict[str, Any]:
+        checked_request_id = validate_request_id(request_id) if request_id is not None else None
+
         @retry(
             retry=retry_if_exception_type(PayPalRetryableError),
             stop=stop_after_attempt(4),
@@ -109,8 +123,8 @@ class PayPalClient:
             headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
             if prefer_representation:
                 headers["Prefer"] = "return=representation"
-            if request_id:
-                headers["PayPal-Request-Id"] = request_id
+            if checked_request_id:
+                headers["PayPal-Request-Id"] = checked_request_id
             if self.partner_attribution_id:
                 headers["PayPal-Partner-Attribution-Id"] = self.partner_attribution_id
             try:
@@ -128,13 +142,21 @@ class PayPalClient:
                 self._token = None  # token revoked or expired early; retry once with a new one
                 raise PayPalRetryableError("PayPal returned 401", 401, _safe_json(resp))
             if resp.status_code in (429, 500, 502, 503, 504):
+                retry_after = _parse_retry_after(resp) if resp.status_code == 429 else None
+                if retry_after:
+                    await asyncio.sleep(min(retry_after, 5.0))
                 raise PayPalRetryableError(
-                    f"PayPal transient error {resp.status_code}", resp.status_code, _safe_json(resp)
+                    f"PayPal transient error {resp.status_code}",
+                    resp.status_code,
+                    _safe_json(resp),
+                    retry_after_seconds=retry_after,
                 )
             if resp.status_code >= 400:
                 body = _safe_json(resp)
+                dbg = body.get("debug_id", "")
+                suffix = f" (debug_id={dbg})" if dbg else ""
                 raise PayPalError(
-                    f"PayPal API error {resp.status_code} on {path}: {body.get('name', '')}",
+                    f"PayPal API error {resp.status_code} on {path}: {body.get('name', '')}{suffix}",
                     resp.status_code,
                     body,
                 )
@@ -295,11 +317,23 @@ class PayPalClient:
     # ------------------------------------------------------------------ Reporting
 
     async def search_transactions(self, start_date: str, end_date: str) -> dict[str, Any]:
-        path = (
-            f"/v1/reporting/transactions?start_date={start_date}&end_date={end_date}"
-            "&fields=transaction_info&page_size=500"
-        )
-        return await self._request("GET", path, prefer_representation=False)
+        all_details: list[dict[str, Any]] = []
+        page = 1
+        max_pages = 20
+        while page <= max_pages:
+            path = (
+                f"/v1/reporting/transactions?start_date={start_date}&end_date={end_date}"
+                f"&fields=transaction_info&page_size=500&page={page}"
+            )
+            res = await self._request("GET", path, prefer_representation=False)
+            details = res.get("transaction_details") or []
+            if isinstance(details, list):
+                all_details.extend(details)
+            total_pages = int(res.get("total_pages", 1) or 1)
+            if page >= total_pages or not details:
+                break
+            page += 1
+        return {"transaction_details": all_details, "total_items": len(all_details)}
 
     # ------------------------------------------------------------------ Webhooks
 
@@ -335,9 +369,21 @@ class PayPalClient:
         return res.get("verification_status") == "SUCCESS"
 
 
+def _parse_retry_after(resp: httpx.Response) -> float | None:
+    raw = resp.headers.get("retry-after", "").strip()
+    if raw and raw.replace(".", "", 1).isdigit():
+        return min(max(float(raw), 0.0), 10.0)
+    return None
+
+
 def _safe_json(resp: httpx.Response) -> dict[str, Any]:
+    data: dict[str, Any]
     try:
         body = resp.json()
-        return body if isinstance(body, dict) else {"body": body}
+        data = dict(body) if isinstance(body, dict) else {"body": body}
     except ValueError:
-        return {"body": resp.text[:500]}
+        data = {"body": resp.text[:500]}
+    debug_hdr = resp.headers.get("paypal-debug-id")
+    if debug_hdr and "debug_id" not in data:
+        data["debug_id"] = debug_hdr
+    return data

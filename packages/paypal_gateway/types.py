@@ -8,6 +8,8 @@ from typing import Any, Protocol
 
 from packages.domain.money import PayPalLine
 
+MAX_PAYPAL_REQUEST_ID_LEN = 108
+
 
 class PayPalError(Exception):
     """A PayPal API call failed."""
@@ -30,9 +32,37 @@ class PayPalError(Exception):
                 return str(detail["issue"])
         return None
 
+    @property
+    def debug_id(self) -> str | None:
+        """PayPal correlation ID (PayPal-Debug-Id / body.debug_id) for incident triage."""
+        val = self.details.get("debug_id")
+        return str(val) if val else None
+
 
 class PayPalRetryableError(PayPalError):
     """Transient 5xx / 429 / transport failure."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        details: dict[str, Any] | None = None,
+        *,
+        retry_after_seconds: float | None = None,
+    ):
+        super().__init__(message, status_code, details)
+        self.retry_after_seconds = retry_after_seconds
+
+
+def validate_request_id(request_id: str) -> str:
+    """Enforce PayPal's PayPal-Request-Id contract (1..108 printable ASCII chars) on writes."""
+    cleaned = request_id.strip() if isinstance(request_id, str) else ""
+    if not cleaned or len(cleaned) > MAX_PAYPAL_REQUEST_ID_LEN or not cleaned.isascii():
+        raise PayPalError(
+            f"Invalid PayPal-Request-Id {request_id!r}: must be 1..{MAX_PAYPAL_REQUEST_ID_LEN} ASCII characters",
+            status_code=400,
+        )
+    return cleaned
 
 
 @dataclass(frozen=True)

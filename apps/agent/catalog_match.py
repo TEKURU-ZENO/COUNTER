@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from rapidfuzz import fuzz
 
@@ -33,7 +34,7 @@ def phonetic_key(text: str) -> str:
     s = re.sub(r"[^a-z]", "", text.lower())
     if not s:
         return ""
-    rules = [
+    rules: list[tuple[str, Any]] = [
         (r"^kn|^gn|^pn|^wr", lambda m: m.group(0)[1]),
         (r"ph", "f"), (r"gh", "g"), (r"ck", "k"), (r"sch", "sk"), (r"tch", "ch"),
         (r"c(?=[eiy])", "s"), (r"c", "k"), (r"q", "k"), (r"x", "ks"), (r"z", "s"),

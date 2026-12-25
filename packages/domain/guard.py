@@ -143,6 +143,9 @@ class Guard:
 
         if step_up is None or step_up.call_id != call_id or step_up.mandate_id != mandate.id:
             return _deny("Possession check (SMS code) not completed in this call")
+        step_up_age = (now - step_up.verified_at).total_seconds()
+        if step_up_age < 0 or step_up_age > self.policy.step_up_max_age_seconds:
+            return _deny("Possession check (SMS code) has expired")
 
         if consent is None:
             return _deny("No recorded spoken consent")

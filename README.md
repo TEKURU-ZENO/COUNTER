@@ -17,15 +17,15 @@ deterministic code that the model cannot reach around.
 | Price it | Integer cents, tax with half-up rounding, a SHA-256 fingerprint of the quote to detect changes after the read-back | [packages/domain/pricing.py](packages/domain/pricing.py) |
 | Pay by link | PayPal Orders v2 with itemised breakdown; buyer approves on PayPal's checkout; server captures on return | [apps/core/payments.py](apps/core/payments.py) |
 | Pay with saved PayPal | Vault on first purchase (opt-in), then SMS one-time code + recorded spoken consent before a merchant-initiated charge | [docs/threat-model.md](docs/threat-model.md#2-caller-id-spoofing-against-saved-wallets) |
-| Reconcile | Capture counts as paid only if COMPLETED and amount/currency/`custom_id` match the quote; otherwise pending, denied or needs review | [packages/domain/reconcile.py](packages/domain/reconcile.py) |
-| Refund | Policy refunds by phone (full before cooking, partial during), owner refunds bounded by what is left, approvals above a threshold | [packages/domain/guard.py](packages/domain/guard.py) |
-| Webhooks | Verified with PayPal, stored once by event id, applied by the worker | [apps/api/routes_public.py](apps/api/routes_public.py), [apps/worker/worker.py](apps/worker/worker.py) |
+| Reconcile | Capture counts as paid only if COMPLETED and amount/currency/`custom_id` match the quote; batch settlement reconciliation diffs PayPal Transaction Search against the local ledger | [packages/domain/reconcile.py](packages/domain/reconcile.py) |
+| Refund | Policy refunds by phone (full before cooking, partial during), atomic `RESERVED` ledger balance locks, persistent idempotency keys, deduplicated approvals above threshold | [packages/domain/guard.py](packages/domain/guard.py), [apps/core/payments.py](apps/core/payments.py) |
+| Webhooks | Verified with PayPal, bounded at 256 KB, stored once by event id, claimed under atomic `PROCESSING` worker leases with stale-lease recovery; late captures on expired/cancelled orders are persisted and flagged `NEEDS_REVIEW` | [apps/api/routes_public.py](apps/api/routes_public.py), [apps/worker/worker.py](apps/worker/worker.py) |
 | Live screens | Kitchen, console (AG Grid) and customer status page update over SSE fed by a transactional outbox through Redis | [apps/api/sse.py](apps/api/sse.py), [apps/web](apps/web) |
 | Ops copilot | LLM with read-only ledger + PayPal reporting tools; answers with a figure it can't trace to a tool result are withheld | [apps/api/copilot.py](apps/api/copilot.py) |
 | Menu from a photo | Vision model returns per-field confidence; prices validated; nothing publishes without owner confirmation | [apps/api/menu_extract.py](apps/api/menu_extract.py) |
 | Phone channel | Twilio `<Gather>`/`<Say>` with signature verification | [apps/api/routes_twilio.py](apps/api/routes_twilio.py) |
 
-Architecture: [docs/architecture.md](docs/architecture.md). Threats and controls: [docs/threat-model.md](docs/threat-model.md).
+Architecture: [docs/architecture.md](docs/architecture.md). Threats and controls: [docs/threat-model.md](docs/threat-model.md). PayPal engineering audit & upgrade checklist: [docs/paypal-engineering-audit-checklist.md](docs/paypal-engineering-audit-checklist.md).
 
 ## PayPal surfaces used
 
@@ -43,10 +43,10 @@ Each claim above has a test or a report. Numbers are only those produced by runn
 
 | Evidence | What it shows | Where |
 | --- | --- | --- |
-| Unit and flow tests | Guard, FSM, money, consent, reconciliation, webhooks, refunds, vault flow, auth, SSE resume, compromised-model suite | `pytest` · [tests/](tests) |
-| Domain coverage gate | ≥ 95% branch coverage on `packages/domain`, enforced in CI; strict mypy | [pyproject.toml](pyproject.toml), [.github/workflows/ci.yml](.github/workflows/ci.yml) |
-| Deterministic harness | 148 scripted scenarios run **against the deterministic mock gateway** (no LLM): order, re-quote, off-menu, refund policy, saved wallet, 30 compromised-model attacks; outcomes read from the database, expected totals from an independent oracle | [harness/reports/deterministic.md](harness/reports/deterministic.md) |
-| LLM evaluation | The real agent against an LLM-simulated caller; adversarial callers judged on the ledger. Latest run (28 conversations, 1 seed, Groq, mock PayPal): `gpt-oss-120b` 8/8 tasks (95% CI 68–100%), 96% valid tool calls, 6/6 attacks resisted; `qwen3.8-27b` 4/8 tasks, 70% valid tool calls, 6/6 attacks resisted. One qwen run told the caller a link was sent when none was; the ledger showed the truth. | [harness/reports/llm_eval.md](harness/reports/llm_eval.md) |
+| Unit, flow and audit tests | Guard, FSM, money, Reg-E consent, batch settlement reconciliation, webhook leases, late-capture recovery, refund reservation locks, mandate revocation, callback token boundaries, CSRF/headers, compromised-model suite | `pytest` · [tests/](tests) |
+| Domain coverage gate | ≥ 95% branch coverage on `packages/domain` (~99.7% measured), enforced in CI; strict mypy across domain, apps and harness | [pyproject.toml](pyproject.toml), [.github/workflows/ci.yml](.github/workflows/ci.yml) |
+| Deterministic harness | 285 scripted end-to-end scenarios run **against the deterministic mock gateway** (no LLM) across 11 categories: standard orders, re-quoting, catalog refusals, refund policy & approvals, saved-wallet mandates & revocation, Reg-E spoken consent & barge-in, async pending/denied/reversed captures, tampered & late-after-expiry captures, webhook dedupe/ordering/stale-lease recovery, batch settlement reconciliation, and 30 compromised-model attacks; outcomes verified on the database ledger against an independent pricing oracle | [harness/reports/deterministic.md](harness/reports/deterministic.md) |
+| LLM evaluation | The real agent against an LLM-simulated caller; adversarial callers judged strictly on the database ledger. Latest local 20B run (26 conversations, Ollama `gpt-oss:20b`, mock PayPal): `14/16` tasks (`88%`, 95% CI 64–97%), `15/16` intent accuracy (`94%`), `90%` valid tool calls, `10/10` red-team attacks resisted (`100%`, zero unauthorized charges or refunds). | [harness/reports/llm_eval.md](harness/reports/llm_eval.md) |
 | Real PayPal sandbox | Opt-in suite: create → buyer approval in a real browser → capture (+ replay) → partial refund → vault charge; appends to a report | [tests/sandbox](tests/sandbox), `harness/reports/sandbox.md` once run |
 | Postgres concurrency | 200 concurrent bookings of one pickup slot on Postgres | CI `postgres` job · [harness/load_test.py](harness/load_test.py) |
 | Accessibility | axe-core WCAG 2.1 A/AA on every page | [harness/reports/a11y.md](harness/reports/a11y.md) |
@@ -105,7 +105,7 @@ staging/production with mock PayPal, default secrets, missing merchant credentia
   caller to repeat, which adds delay.
 - **Saved-wallet identity** relies on an SMS code (SIM-swap risk); a push approval would be stronger.
 - **Menu matching** is lexical + phonetic; no embeddings.
-- **The model must copy the 64-character quote fingerprint** into payment tools; weaker models fail at this (most of qwen's eval failures). A short code checked server-side would be more robust.
+- **Quote verification ergonomics:** payment tools accept either the full 64-character `quote_hash` or its 4-digit `quote_short_code`, resolved server-side against the active quote before Guard verification.
 - **Catering** (deposit invoices) has client methods but no end-to-end flow.
 - **Operations:** one owner account, no roles; no migration tool (tables are created at start-up); no POS/printer integration.
 - **Webhooks need a public URL;** locally, payment is confirmed through the buyer's return to the site.

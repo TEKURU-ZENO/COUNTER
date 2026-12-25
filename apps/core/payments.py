@@ -20,13 +20,15 @@ import hmac
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from apps.api.db.models import ApprovalModel, CallModel, OrderModel, Shop, utc_now
+from apps.api.db.models import ApprovalModel, CallModel, OrderModel, PaymentModel, RefundModel, Shop, utc_now
 from apps.api.db.repository import OrderRepository
+from apps.core import identity
 from apps.core.settings import Settings
 from packages.domain.fsm import can_transition, refund_action
 from packages.domain.guard import Guard
@@ -40,7 +42,14 @@ from packages.domain.models import (
     ShopPolicy,
 )
 from packages.domain.money import MoneyError, PayPalLine, value_to_cents
-from packages.domain.reconcile import CaptureOutcome, reconcile_capture
+from packages.domain.reconcile import (
+    CaptureOutcome,
+    LedgerPayment,
+    SettlementReport,
+    SettlementTransaction,
+    reconcile_capture,
+    reconcile_settlement_batch,
+)
 from packages.paypal_gateway.types import PayPalError, PayPalGateway, approval_link, extract_capture
 
 logger = logging.getLogger("counter.payments")
@@ -159,6 +168,7 @@ class PaymentService:
 
         oid, currency, lines, subtotal, tax, total, qhash = snapshot
         web = self.settings.web_base_url.rstrip("/")
+        rt = identity.paypal_callback_token(self.settings.secret_key.get_secret_value(), oid)
         try:
             pp = await self.paypal.create_order(
                 order_id=oid,
@@ -167,8 +177,8 @@ class PaymentService:
                 subtotal_cents=subtotal,
                 tax_cents=tax,
                 total_cents=total,
-                return_url=f"{web}/api/v1/paypal/return?order_id={oid}",
-                cancel_url=f"{web}/api/v1/paypal/cancel?order_id={oid}",
+                return_url=f"{web}/api/v1/paypal/return?order_id={oid}&rt={rt}",
+                cancel_url=f"{web}/api/v1/paypal/cancel?order_id={oid}&rt={rt}",
                 vault_on_success=vault_opt_in,
                 request_id=f"order:{oid}:create:{qhash[:16]}",
             )
@@ -408,6 +418,15 @@ class PaymentService:
                 caller_authenticated=hmac.compare_digest(order.caller_hash, caller_hash),
             )
             if decision.kind == GuardDecisionKind.NEEDS_APPROVAL:
+                existing_approval = await repo.pending_approval_for_order(order_id)
+                if existing_approval is not None:
+                    return FlowResult(
+                        False,
+                        decision.reason,
+                        order_id,
+                        order.state,
+                        {"needs_approval": True, "approval_id": existing_approval.id, "duplicate": True},
+                    )
                 approval = await repo.create_approval(
                     order_id=order_id, amount_cents=decision.computed_amount_cents or 0, reason=decision.reason
                 )
@@ -449,9 +468,22 @@ class PaymentService:
     async def _execute_refund(
         self, order_id: str, amount: int, *, source: str, approved_by: str | None, request_id: str, reason: str
     ) -> FlowResult:
-        async with self.sm() as session:
+        async with self.sm() as session, session.begin():
             repo = OrderRepository(session)
-            order = await repo.get_order(order_id)
+            existing_req = await repo.refund_by_idempotency_key(request_id)
+            if existing_req is not None and existing_req.status in ("COMPLETED", "PENDING"):
+                order = await repo.get_order(order_id)
+                return FlowResult(
+                    existing_req.status == "COMPLETED",
+                    existing_req.status,
+                    order_id,
+                    order.state if order else None,
+                    {"refund_cents": existing_req.amount_cents, "paypal_refund_id": existing_req.paypal_refund_id},
+                )
+            if existing_req is not None and existing_req.status == "RESERVED":
+                return FlowResult(False, "Refund already in progress", order_id)
+
+            order = await session.get(OrderModel, order_id, with_for_update=True)
             payment = await repo.payment_for_order(order_id)
             if order is None or payment is None or payment.status != "COMPLETED":
                 return FlowResult(False, "No completed payment to refund", order_id)
@@ -465,6 +497,26 @@ class PaymentService:
             if not bound.allowed:
                 return FlowResult(False, bound.reason, order_id, order.state)
             capture_id, currency, captured = payment.capture_id, payment.currency, payment.amount_cents
+            if existing_req is not None and existing_req.status == "FAILED":
+                existing_req.status = "RESERVED"
+                existing_req.amount_cents = amount
+                existing_req.reason = reason
+                reservation_id = existing_req.id
+                await session.flush()
+            else:
+                reserved = await repo.record_refund(
+                    order_id=order_id,
+                    capture_id=capture_id,
+                    paypal_refund_id=None,
+                    idempotency_key=request_id,
+                    amount_cents=amount,
+                    currency=currency,
+                    reason=reason,
+                    status="RESERVED",
+                    source=source,
+                    approved_by=approved_by,
+                )
+                reservation_id = reserved.id
 
         try:
             resp = await self.paypal.refund_capture(
@@ -473,11 +525,18 @@ class PaymentService:
             )
         except PayPalError as exc:
             logger.error("Refund failed for %s: %s", order_id, exc.issue or exc)
+            async with self.sm() as session, session.begin():
+                res_row = await session.get(RefundModel, reservation_id)
+                if res_row is not None and res_row.status == "RESERVED":
+                    res_row.status = "FAILED"
             return FlowResult(False, f"PayPal refused the refund: {exc.issue or exc.status_code}", order_id)
 
         async with self.sm() as session, session.begin():
             repo = OrderRepository(session)
-            await self._record_refund(repo, order_id, capture_id, captured, resp, currency, source, approved_by, reason)
+            await self._record_refund(
+                repo, order_id, capture_id, captured, resp, currency, source, approved_by, reason,
+                reservation_id=reservation_id,
+            )
             order = await repo.get_order(order_id)
             assert order is not None
             return FlowResult(resp.get("status") == "COMPLETED", str(resp.get("status")), order_id, order.state,
@@ -494,17 +553,29 @@ class PaymentService:
         source: str,
         approved_by: str | None,
         reason: str,
+        *,
+        reservation_id: str | None = None,
     ) -> None:
         refund_id = str(resp.get("id", ""))
         status = str(resp.get("status", "PENDING"))
+        amount = value_to_cents(resp["amount"]["value"])
         existing = await repo.refund_by_paypal_id(refund_id) if refund_id else None
+        reserved = await repo.session.get(RefundModel, reservation_id) if reservation_id else None
+
         if existing is not None:
+            if reserved is not None and reserved.id != existing.id:
+                await repo.session.delete(reserved)
+                await repo.session.flush()
             if existing.status == status:
                 return
             existing.status = status
             await repo.session.flush()
+        elif reserved is not None:
+            reserved.paypal_refund_id = refund_id or None
+            reserved.amount_cents = amount
+            reserved.status = status
+            await repo.session.flush()
         else:
-            amount = value_to_cents(resp["amount"]["value"])
             await repo.record_refund(
                 order_id=order_id, capture_id=capture_id, paypal_refund_id=refund_id or None,
                 amount_cents=amount, currency=currency, reason=reason, status=status,
@@ -512,7 +583,7 @@ class PaymentService:
             )
         if status != "COMPLETED":
             return
-        total = await repo.refunded_total(capture_id)
+        total = await repo.completed_refunded_total(capture_id)
         order = await repo.get_order(order_id)
         assert order is not None
         action = refund_action(captured_cents, min(total, captured_cents))
@@ -558,6 +629,52 @@ class PaymentService:
                         return "captured_after_pending"
                     await self._apply_capture(repo, order, wrapped, source="link", trigger="webhook")
                     return "captured_from_webhook"
+
+                facts = extract_capture(wrapped)
+                if facts is None:
+                    await self._flag(repo, order, f"Capture webhook missing capture details in state {state.value}")
+                    return "flagged"
+                result = reconcile_capture(
+                    expected_order_id=order.id,
+                    expected_total_cents=order.total_cents,
+                    expected_currency=order.currency,
+                    status=facts.status,
+                    amount_value=facts.amount_value,
+                    currency=facts.currency,
+                    custom_id=facts.custom_id,
+                )
+                fee = None
+                if facts.fee_value:
+                    try:
+                        fee = value_to_cents(facts.fee_value)
+                    except MoneyError:
+                        fee = None
+                await repo.upsert_payment(
+                    order_id=order.id,
+                    paypal_order_id=order.paypal_order_id or "",
+                    capture_id=facts.capture_id,
+                    status=facts.status or "COMPLETED",
+                    amount_cents=result.captured_cents or 0,
+                    currency=facts.currency or order.currency,
+                    fee_cents=fee,
+                    source="link",
+                )
+                if state in (OrderState.CANCELLED, OrderState.LINK_EXPIRED, OrderState.PAYMENT_DENIED):
+                    await self._flag(
+                        repo,
+                        order,
+                        f"Late capture {facts.capture_id} completed after order entered {state.value}",
+                        {"capture_id": facts.capture_id, "prior_state": state.value, "trigger": "webhook"},
+                    )
+                    return "flagged_late_capture"
+                if result.outcome == CaptureOutcome.MISMATCH:
+                    await self._flag(
+                        repo,
+                        order,
+                        "; ".join(result.reasons),
+                        {"capture_id": facts.capture_id, "trigger": "webhook"},
+                    )
+                    return "flagged"
                 await repo.append_event(order.id, "PAYPAL_CAPTURE_CONFIRMED", {"capture_id": resource.get("id")},
                                         ActorType.PAYPAL)
                 return "confirmed"
@@ -593,6 +710,13 @@ class PaymentService:
                                       shop_id=order.shop_id, max_charge_cents=DEFAULT_MANDATE_CAP_CENTS,
                                       source_order_id=order.id)
             return "mandate_created"
+
+        if event_type in ("VAULT.PAYMENT-TOKEN.DELETED", "VAULT.PAYMENT-TOKEN.REVOKED"):
+            vault_id = str(resource.get("id", ""))
+            if not vault_id:
+                return "ignored:missing_vault_id"
+            revoked = await repo.revoke_mandates_by_vault_id(vault_id)
+            return "mandate_revoked" if revoked else "noop"
 
         if event_type == "INVOICING.INVOICE.PAID":
             invoice_number = (resource.get("detail") or {}).get("invoice_number")
@@ -641,3 +765,48 @@ class PaymentService:
                 return FlowResult(False, f"Cannot {action.value} from {order.state}", order_id, order.state)
             order = await repo.transition(order_id, order.version, action, ActorType.OWNER, actor_id=owner)
             return FlowResult(True, "ok", order_id, order.state)
+
+    # ------------------------------------------------------------------ batch settlement reconciliation
+
+    async def reconcile_settlement(self, start: datetime, end: datetime) -> SettlementReport:
+        """Compare PayPal Transaction Search results against the local payments ledger for [start, end)."""
+        raw = await self.paypal.search_transactions(
+            start.strftime("%Y-%m-%dT%H:%M:%S-0000"),
+            (end - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S-0000"),
+        )
+        paypal_txns: list[SettlementTransaction] = []
+        for item in raw.get("transaction_details", []) or []:
+            info = item.get("transaction_info") or {}
+            amt = info.get("transaction_amount") or {}
+            val = str(amt.get("value", ""))
+            if val.startswith("-"):
+                continue
+            tx_id = str(info.get("transaction_id", ""))
+            if not tx_id:
+                continue
+            paypal_txns.append(
+                SettlementTransaction(
+                    capture_id=tx_id,
+                    amount_value=val,
+                    currency=str(amt.get("currency_code", "")),
+                    status_code=str(info.get("transaction_status", "")),
+                    custom_id=info.get("custom_field"),
+                )
+            )
+        async with self.sm() as session:
+            rows = (
+                await session.execute(
+                    select(PaymentModel).where(PaymentModel.created_at >= start, PaymentModel.created_at < end)
+                )
+            ).scalars().all()
+        ledger_rows = [
+            LedgerPayment(
+                capture_id=r.capture_id,
+                order_id=r.order_id,
+                amount_cents=r.amount_cents,
+                currency=r.currency,
+                status=r.status,
+            )
+            for r in rows
+        ]
+        return reconcile_settlement_batch(paypal_txns, ledger_rows)

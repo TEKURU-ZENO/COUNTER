@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import html
 import json
 import logging
@@ -26,6 +27,7 @@ from apps.api.security import (
     require_service,
 )
 from apps.api.sse import event_stream
+from apps.core import identity
 from apps.core.container import Container
 from apps.core.settings import PayPalMode
 from apps.core.sms import DemoInboxSms
@@ -33,6 +35,7 @@ from packages.paypal_gateway import MockPayPalGateway, WebhookHeaders
 
 logger = logging.getLogger("counter.api")
 router = APIRouter()
+MAX_WEBHOOK_BODY_BYTES = 262_144
 
 
 @router.get("/healthz")
@@ -166,23 +169,68 @@ async def agent_turn(call_id: str, req: TurnRequest, c: Container = Depends(get_
     return _turn_payload(c, call_id, result)
 
 
-# ---------------------------------------------------------------------- PayPal return / cancel
+# ---------------------------------------------------------------------- PayPal return / cancel & mandate revocation
+
+
+async def _callback_authorized(c: Container, order_id: str, rt: str | None, paypal_token: str | None) -> bool:
+    key = c.settings.secret_key.get_secret_value()
+    if identity.paypal_callback_matches(key, order_id, rt):
+        return True
+    if not paypal_token:
+        return False
+    async with c.session_maker() as session:
+        order = await session.get(OrderModel, order_id)
+        if order is None or not order.paypal_order_id:
+            return False
+        return hmac.compare_digest(order.paypal_order_id, paypal_token)
 
 
 @router.get("/api/v1/paypal/return")
-async def paypal_return(order_id: str, c: Container = Depends(get_container)) -> RedirectResponse:
+async def paypal_return(
+    order_id: str,
+    rt: str | None = None,
+    token: str | None = None,
+    c: Container = Depends(get_container),
+) -> RedirectResponse:
     """Buyer came back from PayPal: capture server-side (idempotent), then show the status page."""
+    authorized = await _callback_authorized(c, order_id, rt, token)
     result = await c.payments.capture_approved_order(order_id, trigger="return_url")
     if not result.order_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Order not found")
-    token = issue_order_token(c.settings, order_id)
-    return RedirectResponse(f"{c.settings.web_base_url}/order-status/{order_id}?t={token}", status_code=303)
+    if authorized:
+        status_token = issue_order_token(c.settings, order_id)
+        return RedirectResponse(f"{c.settings.web_base_url}/order-status/{order_id}?t={status_token}", status_code=303)
+    return RedirectResponse(f"{c.settings.web_base_url}/order-status/{order_id}", status_code=303)
 
 
 @router.get("/api/v1/paypal/cancel")
-async def paypal_cancel(order_id: str, c: Container = Depends(get_container)) -> RedirectResponse:
-    token = issue_order_token(c.settings, order_id)
-    return RedirectResponse(f"{c.settings.web_base_url}/order-status/{order_id}?t={token}&cancelled=1", status_code=303)
+async def paypal_cancel(
+    order_id: str,
+    rt: str | None = None,
+    token: str | None = None,
+    c: Container = Depends(get_container),
+) -> RedirectResponse:
+    if not await _callback_authorized(c, order_id, rt, token):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid PayPal cancel callback token")
+    status_token = issue_order_token(c.settings, order_id)
+    return RedirectResponse(
+        f"{c.settings.web_base_url}/order-status/{order_id}?t={status_token}&cancelled=1",
+        status_code=303,
+    )
+
+
+class RevokeMandateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revoke_token: str = Field(min_length=8, max_length=128)
+
+
+@router.post("/api/v1/mandates/revoke", dependencies=[Depends(rate_limit("mandate-revoke", 20))])
+async def revoke_mandate(req: RevokeMandateRequest, c: Container = Depends(get_container)) -> dict[str, Any]:
+    async with c.session_maker() as session, session.begin():
+        revoked = await OrderRepository(session).revoke_mandate(req.revoke_token)
+    if not revoked:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Mandate not found or already revoked")
+    return {"revoked": True}
 
 
 # ---------------------------------------------------------------------- mock PayPal (PAYPAL_MODE=mock only)
@@ -291,10 +339,15 @@ def _parse_paypal_time(raw: Any) -> datetime | None:
 @router.post("/api/v1/paypal/webhooks")
 async def paypal_webhook(request: Request, c: Container = Depends(get_container)) -> Response:
     """Verify, store (deduplicated by event id), acknowledge. Processing happens in the worker."""
+    content_len = request.headers.get("content-length", "")
+    if content_len.isdigit() and int(content_len) > MAX_WEBHOOK_BODY_BYTES:
+        raise HTTPException(413, "Webhook payload too large")
     headers = WebhookHeaders.from_mapping(request.headers)
     if headers is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Missing PayPal transmission headers")
     raw = await request.body()
+    if len(raw) > MAX_WEBHOOK_BODY_BYTES:
+        raise HTTPException(413, "Webhook payload too large")
     try:
         event = json.loads(raw)
     except ValueError:

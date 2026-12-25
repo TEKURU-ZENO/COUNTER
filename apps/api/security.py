@@ -106,8 +106,10 @@ async def require_merchant(request: Request, c: Container = Depends(get_containe
 
 async def require_service(request: Request, c: Container = Depends(get_container)) -> None:
     expected = c.settings.service_token.get_secret_value() if c.settings.service_token else ""
-    supplied = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
-    if not expected or not hmac.compare_digest(supplied, expected):
+    auth_header = request.headers.get("authorization", "").strip()
+    scheme, _, credentials = auth_header.partition(" ")
+    supplied = credentials.strip() if scheme.lower() == "bearer" else ""
+    if not expected or not supplied or not hmac.compare_digest(supplied, expected):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Service token required")
 
 

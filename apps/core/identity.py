@@ -42,3 +42,14 @@ def otp_hash(code: str, key: str, call_id: str) -> str:
 def otp_matches(code: str, expected_hash: str, key: str, call_id: str) -> bool:
     cleaned = re.sub(r"[^0-9]", "", code)
     return hmac.compare_digest(otp_hash(cleaned, key, call_id), expected_hash)
+
+
+def paypal_callback_token(key: str, order_id: str) -> str:
+    """HMAC capability token bound into PayPal return_url and cancel_url for one order."""
+    return hmac.new(key.encode(), f"paypal-cb:{order_id}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def paypal_callback_matches(key: str, order_id: str, supplied: str | None) -> bool:
+    if not supplied:
+        return False
+    return hmac.compare_digest(paypal_callback_token(key, order_id), supplied)

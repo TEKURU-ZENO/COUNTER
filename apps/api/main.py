@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from apps.api import routes_merchant, routes_public, routes_twilio
+from apps.api.middleware import SecurityAndCorrelationMiddleware
 from apps.api.security import RateLimiter
 from apps.core.container import Container, build_container
 from apps.core.integrations import outbox_sinks
@@ -48,13 +49,14 @@ def create_app(settings: Settings | None = None, container: Container | None = N
             if container is None:
                 await c.aclose()
 
-    app = FastAPI(title="COUNTER API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="COUNTER API", version="0.3.0", lifespan=lifespan)
+    app.add_middleware(SecurityAndCorrelationMiddleware, allowed_origins=settings.cors_origins)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT"],
-        allow_headers=["Content-Type", "X-Call-Token", "Last-Event-ID"],
+        allow_headers=["Content-Type", "X-Call-Token", "Last-Event-ID", "X-Request-Id"],
     )
     app.include_router(routes_public.router)
     app.include_router(routes_merchant.router)

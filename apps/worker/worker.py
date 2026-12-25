@@ -58,6 +58,10 @@ class CounterWorker:
         resource = json.loads(payload_json).get("resource", {}) or {}
         try:
             if event_type == "CHECKOUT.ORDER.APPROVED":
+                async with self.c.session_maker() as session:
+                    existing = await session.get(WebhookEventModel, event_id)
+                    if existing is None or existing.status == "PROCESSED":
+                        return
                 # Recovery trigger: same idempotent capture the return URL uses. PayPal calls happen
                 # outside any transaction, so the status update is its own transaction.
                 order = await self._order_by_paypal_id(str(resource.get("id", "")))
@@ -74,6 +78,7 @@ class CounterWorker:
                     return
                 outcome = await self.c.payments.apply_webhook(session, event_type, resource)
                 row.status = "PROCESSED"
+                row.claimed_at = None
                 row.processed_at = utc_now()
                 row.last_error = outcome
         except OptimisticLockConflictError as exc:
@@ -93,6 +98,7 @@ class CounterWorker:
                 return
             row.attempts += 1 if failed else 0
             row.status = "FAILED" if failed and row.attempts >= MAX_ATTEMPTS else status
+            row.claimed_at = None
             row.last_error = note
             if status == "PROCESSED":
                 row.processed_at = utc_now()

@@ -203,10 +203,11 @@ class RefundModel(Base):
     order_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     capture_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     paypal_refund_id: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
     amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
     reason: Mapped[str] = mapped_column(String(255), default="")
-    status: Mapped[str] = mapped_column(String(32), nullable=False)  # COMPLETED, PENDING, FAILED
+    status: Mapped[str] = mapped_column(String(32), nullable=False)  # RESERVED, COMPLETED, PENDING, FAILED
     source: Mapped[str] = mapped_column(String(32), default="agent")  # agent, owner, paypal
     approved_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
@@ -222,6 +223,7 @@ class WebhookEventModel(Base):
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     paypal_create_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="RECEIVED", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

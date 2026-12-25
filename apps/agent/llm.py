@@ -221,14 +221,12 @@ class OpenAICompatibleLLM:
             # a phone turn needs one tool choice, not an essay, and reasoning adds latency.
             body["reasoning_effort"] = "low"
             body["max_tokens"] = max(max_tokens, 1024)
-        if tools:
+        if tools and tool_choice != "none":
             body["tools"] = [
                 {"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}
                 for t in tools
             ]
-            if tool_choice == "none":
-                body["tool_choice"] = "none"
-            elif tool_choice:
+            if tool_choice:
                 body["tool_choice"] = {"type": "function", "function": {"name": tool_choice}}
         for attempt in range(6):
             try:
@@ -248,7 +246,7 @@ class OpenAICompatibleLLM:
         model = self.model
         finish: str | None = None
         async with self._http.stream(
-            "POST", self._url, json=body, headers={"Authorization": f"Bearer {self._key}"}, timeout=60.0
+            "POST", self._url, json=body, headers={"Authorization": f"Bearer {self._key}"}, timeout=180.0
         ) as resp:
             if resp.status_code == 429:
                 detail = (await resp.aread()).decode("utf-8", "replace")
@@ -262,8 +260,8 @@ class OpenAICompatibleLLM:
                     seconds = 2.0
                 raise RateLimitedError(seconds + 0.25)
             if resp.status_code >= 400:
-                detail = (await resp.aread())[:300]
-                raise RuntimeError(f"LLM HTTP {resp.status_code}: {detail!r}")
+                err_bytes = (await resp.aread())[:300]
+                raise RuntimeError(f"LLM HTTP {resp.status_code}: {err_bytes!r}")
             event_name = ""
             async for line in resp.aiter_lines():
                 if line.startswith("event:"):
@@ -329,9 +327,11 @@ def build_llm(settings: Settings, http: httpx.AsyncClient, model: str | None = N
         if not settings.anthropic_api_key:
             return None
         return AnthropicLLM(settings.anthropic_api_key.get_secret_value(), chosen)
-    if not settings.openai_api_key:
+    is_local = any(h in settings.openai_base_url for h in ("localhost", "127.0.0.1"))
+    if not settings.openai_api_key and not is_local:
         return None
-    return OpenAICompatibleLLM(settings.openai_api_key.get_secret_value(), chosen, settings.openai_base_url, http)
+    api_key = settings.openai_api_key.get_secret_value() if settings.openai_api_key else "local-ollama"
+    return OpenAICompatibleLLM(api_key, chosen, settings.openai_base_url, http)
 
 
 class ScriptedLLM:

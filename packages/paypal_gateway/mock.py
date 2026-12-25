@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from packages.domain.money import PayPalLine, build_purchase_unit, cents_to_value, value_to_cents
-from packages.paypal_gateway.types import PayPalError, WebhookHeaders
+from packages.paypal_gateway.types import PayPalError, WebhookHeaders, validate_request_id
 
 _counter = itertools.count(1)
 
@@ -81,7 +81,11 @@ class MockPayPalGateway:
             raise err
 
     def _replayed(self, request_id: str) -> dict[str, Any] | None:
+        validate_request_id(request_id)
         return self._replay.get(request_id)
+
+    def revoke_vault_token(self, vault_id: str) -> None:
+        self.vault_tokens.discard(vault_id)
 
     # ------------------------------------------------------------------ buyer simulation
 
@@ -265,13 +269,14 @@ class MockPayPalGateway:
                 "Refund exceeds captured amount", 422, {"details": [{"issue": "REFUND_AMOUNT_EXCEEDED"}]}
             )
         capture["refunded_cents"] += amount_cents
-        refund = {
-            "id": _next_id("REF-"),
+        ref_id = _next_id("REF-")
+        refund: dict[str, Any] = {
+            "id": ref_id,
             "status": "COMPLETED",
             "amount": {"currency_code": currency, "value": cents_to_value(amount_cents)},
             "links": [{"rel": "up", "href": f"/v2/payments/captures/{capture_id}"}],
         }
-        self.refunds[refund["id"]] = refund
+        self.refunds[ref_id] = refund
         self._replay[request_id] = refund
         return refund
 

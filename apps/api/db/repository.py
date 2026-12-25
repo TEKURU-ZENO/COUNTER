@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -337,10 +337,21 @@ class OrderRepository:
         return payment
 
     async def refunded_total(self, capture_id: str) -> int:
-        """Cumulative refunds PayPal confirmed or is still processing for one capture."""
+        """Cumulative refunds reserved, pending, or completed for one capture (prevents concurrent double-refunds)."""
         total = await self.session.scalar(
             select(func.coalesce(func.sum(RefundModel.amount_cents), 0)).where(
-                RefundModel.capture_id == capture_id, RefundModel.status.in_(("COMPLETED", "PENDING"))
+                RefundModel.capture_id == capture_id,
+                RefundModel.status.in_(("COMPLETED", "PENDING", "RESERVED")),
+            )
+        )
+        return int(total or 0)
+
+    async def completed_refunded_total(self, capture_id: str) -> int:
+        """Cumulative refunds confirmed COMPLETED by PayPal for one capture."""
+        total = await self.session.scalar(
+            select(func.coalesce(func.sum(RefundModel.amount_cents), 0)).where(
+                RefundModel.capture_id == capture_id,
+                RefundModel.status == "COMPLETED",
             )
         )
         return int(total or 0)
@@ -349,11 +360,24 @@ class OrderRepository:
         res = await self.session.execute(select(RefundModel).where(RefundModel.paypal_refund_id == paypal_refund_id))
         return res.scalar_one_or_none()
 
+    async def refund_by_idempotency_key(self, idempotency_key: str) -> RefundModel | None:
+        res = await self.session.execute(select(RefundModel).where(RefundModel.idempotency_key == idempotency_key))
+        return res.scalar_one_or_none()
+
     async def record_refund(self, **kwargs: Any) -> RefundModel:
         refund = RefundModel(**kwargs)
         self.session.add(refund)
         await self.session.flush()
         return refund
+
+    async def pending_approval_for_order(self, order_id: str) -> ApprovalModel | None:
+        res = await self.session.execute(
+            select(ApprovalModel)
+            .where(ApprovalModel.order_id == order_id, ApprovalModel.status == "PENDING")
+            .order_by(ApprovalModel.requested_at.desc())
+            .limit(1)
+        )
+        return res.scalar_one_or_none()
 
     async def create_approval(self, *, order_id: str, amount_cents: int, reason: str) -> ApprovalModel:
         approval = ApprovalModel(order_id=order_id, requested_amount_cents=amount_cents, reason=reason)
@@ -409,6 +433,15 @@ class OrderRepository:
             .execution_options(synchronize_session=False)
         )
         return bool(res.rowcount)  # type: ignore[attr-defined]
+
+    async def revoke_mandates_by_vault_id(self, vault_id: str) -> int:
+        res = await self.session.execute(
+            update(VaultMandateModel)
+            .where(VaultMandateModel.vault_id == vault_id, VaultMandateModel.status == "ACTIVE")
+            .values(status="REVOKED", revoked_at=utc_now())
+            .execution_options(synchronize_session=False)
+        )
+        return int(res.rowcount or 0)  # type: ignore[attr-defined]
 
     async def vault_charges_since(self, mandate_id: str, since: datetime) -> int:
         count = await self.session.scalar(
@@ -475,6 +508,7 @@ class OrderRepository:
         )
 
     async def create_challenge(self, *, call_id: str, mandate_id: str, code_hash: str, ttl_seconds: int) -> None:
+        await self.expire_open_challenges(call_id, mandate_id)
         self.session.add(
             StepUpChallengeModel(
                 call_id=call_id,
@@ -484,6 +518,26 @@ class OrderRepository:
             )
         )
         await self.session.flush()
+
+    async def expire_open_challenges(self, call_id: str, mandate_id: str) -> None:
+        now = utc_now()
+        await self.session.execute(
+            update(StepUpChallengeModel)
+            .where(
+                StepUpChallengeModel.call_id == call_id,
+                StepUpChallengeModel.mandate_id == mandate_id,
+                StepUpChallengeModel.verified_at.is_(None),
+                StepUpChallengeModel.expires_at > now,
+            )
+            .values(expires_at=now - timedelta(seconds=1))
+            .execution_options(synchronize_session=False)
+        )
+
+    async def challenge_count_for_call(self, call_id: str) -> int:
+        count = await self.session.scalar(
+            select(func.count(StepUpChallengeModel.id)).where(StepUpChallengeModel.call_id == call_id)
+        )
+        return int(count or 0)
 
     async def open_challenge(self, call_id: str, mandate_id: str) -> StepUpChallengeModel | None:
         res = await self.session.execute(
@@ -538,12 +592,31 @@ class OrderRepository:
             return False
         return True
 
-    async def claim_webhook_events(self, limit: int = 20) -> Sequence[WebhookEventModel]:
+    async def claim_webhook_events(self, limit: int = 20, *, lease_seconds: int = 120) -> Sequence[WebhookEventModel]:
+        """Atomically transition unclaimed or stale-leased webhook rows to PROCESSING inside FOR UPDATE SKIP LOCKED."""
+        now = utc_now()
+        stale_cutoff = now - timedelta(seconds=lease_seconds)
         res = await self.session.execute(
             select(WebhookEventModel)
-            .where(WebhookEventModel.status.in_(("RECEIVED", "RETRY")))
+            .where(
+                or_(
+                    WebhookEventModel.status.in_(("RECEIVED", "RETRY")),
+                    and_(
+                        WebhookEventModel.status == "PROCESSING",
+                        or_(
+                            WebhookEventModel.claimed_at.is_(None),
+                            WebhookEventModel.claimed_at <= stale_cutoff,
+                        ),
+                    ),
+                )
+            )
             .order_by(WebhookEventModel.received_at.asc())
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
-        return res.scalars().all()
+        rows = res.scalars().all()
+        for row in rows:
+            row.status = "PROCESSING"
+            row.claimed_at = now
+        await self.session.flush()
+        return rows

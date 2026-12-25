@@ -103,13 +103,32 @@ async def extract_menu(c: Container, image: bytes, media_type: str) -> dict[str,
     from anthropic import AsyncAnthropic
 
     model = s.vision_model or s.llm_model
+    assert model is not None
     client = AsyncAnthropic(api_key=s.anthropic_api_key.get_secret_value())
+    tools_arg: Any = [TOOL]
+    choice_arg: Any = {"type": "tool", "name": "submit_menu"}
+    messages_arg: Any = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": base64.b64encode(image).decode(),
+                    },
+                },
+                {"type": "text", "text": PROMPT},
+            ],
+        }
+    ]
     msg = await client.messages.create(
-        model=model, max_tokens=4000, tools=[TOOL], tool_choice={"type": "tool", "name": "submit_menu"},
-        messages=[{"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": media_type,
-                                          "data": base64.b64encode(image).decode()}},
-            {"type": "text", "text": PROMPT}]}],
+        model=model,
+        max_tokens=4000,
+        tools=tools_arg,
+        tool_choice=choice_arg,
+        messages=messages_arg,
     )
     payload = next((b.input for b in msg.content if b.type == "tool_use"), None)
     try:

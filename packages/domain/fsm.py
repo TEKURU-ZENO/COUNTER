@@ -58,7 +58,22 @@ TRANSITION_TABLE: dict[OrderAction, TransitionRule] = {
         "paypal_capture_reversed",
     ),
     OrderAction.FLAG_REVIEW: TransitionRule(
-        frozenset({S.QUOTED, S.LINK_SENT, S.APPROVED, S.PAYMENT_PENDING, S.CAPTURED, S.IN_KITCHEN, S.READY}),
+        frozenset(
+            {
+                S.QUOTED,
+                S.LINK_SENT,
+                S.APPROVED,
+                S.PAYMENT_PENDING,
+                S.CAPTURED,
+                S.IN_KITCHEN,
+                S.READY,
+                S.PICKED_UP,
+                S.NO_SHOW,
+                S.CANCELLED,
+                S.LINK_EXPIRED,
+                S.PAYMENT_DENIED,
+            }
+        ),
         S.NEEDS_REVIEW,
         "reconciliation_mismatch",
     ),

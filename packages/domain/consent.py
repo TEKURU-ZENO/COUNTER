@@ -22,6 +22,11 @@ _HEDGES = (
     "maybe", "i guess", "i think", "not sure", "probably", "what", "how much", "huh",
     "repeat", "say that again", "hmm", "um", "uh", "which", "why",
 )
+_CONDITIONALS = (
+    "if", "unless", "but", "except", "only", "instead", "actually",
+    "change", "remove", "add", "discount", "free", "cheaper", "less",
+    "half", "off", "coupon", "promo", "waive",
+)
 _AFFIRMATIVES = (
     "yes", "yeah", "yep", "yup", "sure", "go ahead", "do it", "confirm", "confirmed",
     "correct", "that's right", "thats right", "please do", "ok", "okay", "charge it",
@@ -56,7 +61,7 @@ def classify_consent(transcript: str) -> ConsentDecision:
 
     if _contains(text, _NEGATIONS):
         return ConsentDecision.NO
-    if "?" in raw or _contains(text, _HEDGES):
+    if "?" in raw or _contains(text, _HEDGES) or _contains(text, _CONDITIONALS):
         return ConsentDecision.UNCLEAR
     if len(text.split()) > _MAX_WORDS_FOR_YES:
         return ConsentDecision.UNCLEAR

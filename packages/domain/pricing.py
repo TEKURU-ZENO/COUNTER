@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from packages.domain.models import (
     CartItem,
     MenuItem,
+    ModifierSelection,
     Quote,
     QuoteLine,
 )
@@ -36,6 +37,18 @@ class MenuItemUnavailableError(PricingError):
         self.item_name = item_name
 
 
+class InvalidQuantityError(PricingError):
+    def __init__(self, item_id: str, qty: int):
+        super().__init__(f"Invalid quantity {qty} for menu item '{item_id}'")
+        self.item_id = item_id
+        self.qty = qty
+
+
+class InvalidModifierError(PricingError):
+    def __init__(self, message: str):
+        super().__init__(message)
+
+
 def format_cents(cents: int) -> str:
     """Format integer cents into a standard currency string (e.g. 1450 -> '$14.50')."""
     sign = "-" if cents < 0 else ""
@@ -50,6 +63,8 @@ def compute_quote_hash(
     tax_cents: int,
     total_cents: int,
     secret_salt: str = "counter_quote_salt",
+    *,
+    tax_rate_bps: int = 825,
 ) -> str:
     """
     Fingerprint of the quote: SHA-256 over a canonical JSON encoding of the cart and totals.
@@ -76,6 +91,7 @@ def compute_quote_hash(
         "shop_id": shop_id,
         "lines": canonical_lines,
         "subtotal_cents": subtotal_cents,
+        "tax_rate_bps": tax_rate_bps,
         "tax_cents": tax_cents,
         "total_cents": total_cents,
         "salt": secret_salt,
@@ -115,6 +131,46 @@ def generate_spoken_readback(lines: Sequence[QuoteLine], subtotal_cents: int, ta
     )
 
 
+def _resolve_line_modifiers(
+    menu_item: MenuItem,
+    selections: Sequence[ModifierSelection],
+) -> tuple[ModifierSelection, ...]:
+    """Validate modifier membership, group constraints, and authoritative catalog pricing."""
+    if not menu_item.modifiers:
+        return tuple(selections)
+
+    defs_by_id = {m.id: m for m in menu_item.modifiers}
+    seen_ids: set[str] = set()
+    group_counts: dict[str, int] = {}
+    resolved: list[ModifierSelection] = []
+
+    for sel in selections:
+        defn = defs_by_id.get(sel.modifier_id)
+        if defn is None:
+            raise InvalidModifierError(f"Modifier '{sel.modifier_id}' is not valid for '{menu_item.name}'")
+        if defn.id in seen_ids:
+            raise InvalidModifierError(f"Duplicate modifier '{defn.id}' on '{menu_item.name}'")
+        seen_ids.add(defn.id)
+        group_counts[defn.group_name] = group_counts.get(defn.group_name, 0) + 1
+        resolved.append(ModifierSelection(defn.id, defn.name, defn.price_delta_cents))
+
+    groups: dict[str, list[tuple[bool, int]]] = {}
+    for mod_def in menu_item.modifiers:
+        groups.setdefault(mod_def.group_name, []).append((mod_def.required, mod_def.max_select))
+
+    for group_name, rules in groups.items():
+        count = group_counts.get(group_name, 0)
+        max_sel = max(limit for _, limit in rules)
+        if count > max_sel:
+            raise InvalidModifierError(
+                f"Modifier group '{group_name}' allows at most {max_sel} selection(s) on '{menu_item.name}'"
+            )
+        if any(req for req, _ in rules) and count == 0:
+            raise InvalidModifierError(f"Required modifier group '{group_name}' missing on '{menu_item.name}'")
+
+    return tuple(resolved)
+
+
 def calculate_quote(
     shop_id: str,
     cart: Sequence[CartItem],
@@ -127,24 +183,16 @@ def calculate_quote(
     Calculates line totals, subtotal, tax (half-up integer rounding in bps), and total in integer cents.
     Generates the quote fingerprint and spoken read-back.
     """
-    if not cart:
-        empty_hash = compute_quote_hash(shop_id, (), 0, 0, 0, secret_salt)
-        return Quote(
-            shop_id=shop_id,
-            lines=(),
-            subtotal_cents=0,
-            tax_rate_bps=tax_rate_bps,
-            tax_cents=0,
-            total_cents=0,
-            quote_hash=empty_hash,
-            spoken_summary="Your cart is currently empty.",
-        )
+    if tax_rate_bps < 0 or tax_rate_bps > 10_000:
+        raise PricingError(f"Invalid tax_rate_bps: {tax_rate_bps}")
 
     computed_lines: list[QuoteLine] = []
     running_subtotal_cents = 0
 
     for item in cart:
-        if item.qty <= 0:
+        if item.qty < 0:
+            raise InvalidQuantityError(item.item_id, item.qty)
+        if item.qty == 0:
             continue
 
         menu_item = menu.get(item.item_id)
@@ -154,7 +202,8 @@ def calculate_quote(
         if not menu_item.available:
             raise MenuItemUnavailableError(menu_item.name)
 
-        modifiers_delta = sum(m.price_delta_cents for m in item.modifiers)
+        resolved_mods = _resolve_line_modifiers(menu_item, item.modifiers)
+        modifiers_delta = sum(m.price_delta_cents for m in resolved_mods)
         unit_total = menu_item.price_cents + modifiers_delta
         line_total = unit_total * item.qty
 
@@ -169,8 +218,21 @@ def calculate_quote(
                 modifiers_delta_cents=modifiers_delta,
                 unit_total_cents=unit_total,
                 line_total_cents=line_total,
-                modifiers=tuple(item.modifiers),
+                modifiers=resolved_mods,
             )
+        )
+
+    if not computed_lines:
+        empty_hash = compute_quote_hash(shop_id, (), 0, 0, 0, secret_salt, tax_rate_bps=tax_rate_bps)
+        return Quote(
+            shop_id=shop_id,
+            lines=(),
+            subtotal_cents=0,
+            tax_rate_bps=tax_rate_bps,
+            tax_cents=0,
+            total_cents=0,
+            quote_hash=empty_hash,
+            spoken_summary="Your cart is currently empty.",
         )
 
     # Integer tax calculation with half-up rounding (add 5000 bps before floor divide by 10000 bps)
@@ -186,6 +248,7 @@ def calculate_quote(
         tax_cents=tax_cents,
         total_cents=total_cents,
         secret_salt=secret_salt,
+        tax_rate_bps=tax_rate_bps,
     )
     spoken = generate_spoken_readback(
         lines=lines_tuple,

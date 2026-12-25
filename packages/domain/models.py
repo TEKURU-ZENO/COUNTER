@@ -127,6 +127,7 @@ class ShopPolicy:
     refund_approval_threshold_cents: int = 2500
     catering_threshold_cents: int = 20000
     consent_max_age_seconds: int = 300
+    step_up_max_age_seconds: int = 900
     max_vault_charges_per_day: int = 3
 
 

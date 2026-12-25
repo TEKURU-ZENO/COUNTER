@@ -277,3 +277,45 @@ async def publish_menu(draft_id: str, req: PublishRequest, owner: str = Depends(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Draft not found or already published")
     count = await publish_draft(c, draft_id, [i.model_dump() for i in req.items], owner)
     return {"published": count}
+
+
+# ---------------------------------------------------------------------- settlement reconciliation
+
+
+class ReconcileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start_date: str = Field(description="YYYY-MM-DD, inclusive")
+    end_date: str = Field(description="YYYY-MM-DD, inclusive")
+
+
+@router.post("/reconciliation")
+async def run_reconciliation(
+    req: ReconcileRequest,
+    _: str = Depends(require_merchant),
+    c: Container = Depends(get_container),
+) -> dict[str, Any]:
+    from apps.api.copilot import DateRange
+
+    try:
+        start, end = DateRange(start_date=req.start_date, end_date=req.end_date).bounds()
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+    report = await c.payments.reconcile_settlement(start, end)
+    return {
+        "clean": report.clean,
+        "matched_count": report.matched_count,
+        "matched_cents": report.matched_cents,
+        "paypal_total_cents": report.paypal_total_cents,
+        "ledger_total_cents": report.ledger_total_cents,
+        "discrepancies": [
+            {
+                "kind": d.kind.value,
+                "capture_id": d.capture_id,
+                "order_id": d.order_id,
+                "paypal_cents": d.paypal_cents,
+                "ledger_cents": d.ledger_cents,
+                "detail": d.detail,
+            }
+            for d in report.discrepancies
+        ],
+    }
